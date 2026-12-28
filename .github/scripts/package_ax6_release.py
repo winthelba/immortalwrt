@@ -89,12 +89,18 @@ def build_index(bin_dir):
 def firmware_packages(bin_dir, device):
     pkgs = set()
     target_dir = os.path.join(bin_dir, "targets", "qualcommax", "ipq807x")
-    for mf in glob.glob(os.path.join(target_dir, "*.manifest")):
-        with open(mf, encoding="utf-8", errors="replace") as f:
-            for line in f:
-                tok = line.split()
-                if tok:
-                    pkgs.add(tok[0])
+    root = os.path.abspath(os.path.join(bin_dir, ".."))
+    manifest_globs = [
+        os.path.join(target_dir, "*.manifest"),
+        os.path.join(root, "build_dir", "target-*", "linux-qualcommax_ipq807x", "*.manifest"),
+    ]
+    for pattern in manifest_globs:
+        for mf in glob.glob(pattern):
+            with open(mf, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    tok = line.split()
+                    if tok:
+                        pkgs.add(tok[0])
     pj = os.path.join(target_dir, "profiles.json")
     if os.path.isfile(pj):
         try:
@@ -141,7 +147,9 @@ def closure(root, index, provides, firmware):
         for dep in info["depends"]:
             resolved = resolve_dep(dep, index, provides, firmware)
             if resolved is None:
-                warnings.append(f"{pkg} depends on missing '{dep}'")
+                # Virtual so:/cmd:/pc: deps are normally satisfied by the firmware image
+                if not dep_name(dep).startswith(("so:", "cmd:", "pc:")):
+                    warnings.append(f"{pkg} depends on missing '{dep}'")
                 continue
             if resolved in firmware:
                 continue
