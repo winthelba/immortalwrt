@@ -26,6 +26,12 @@ PLUGINS = [
     ("03-passwall2", "luci-app-passwall2"),
 ]
 
+# Some plugins select their core via Kconfig instead of declaring a runtime
+# Depends, so their dependency closure needs an explicit extra root.
+EXTRA_DEPS = {
+    "luci-app-passwall2": ["xray-core"],
+}
+
 
 def dep_name(token):
     """Strip version comparison and whitespace from an apk dependency token."""
@@ -168,6 +174,8 @@ def closure(root, index, provides, firmware):
 
     if root not in index:
         return [], [f"plugin {root} not found in built packages"]
+    for extra in EXTRA_DEPS.get(root, []):
+        visit(extra)
     visit(root)
     return ordered, warnings
 
