@@ -29,7 +29,7 @@ jobs:
     timeout-minutes: 360
     env:
       DEVICE: ${{ inputs.device || 'redmi_ax6-stock' }}
-      CREATE_RELEASE: ${{ inputs.create_release || true }}
+      CREATE_RELEASE: ${{ github.event_name == 'schedule' || inputs.create_release }}
 
     steps:
       - name: Checkout owrt branch
@@ -89,23 +89,55 @@ jobs:
           CONFIG_PACKAGE_luci-app-ssr-plus=m
           CONFIG_PACKAGE_luci-app-passwall=m
           CONFIG_PACKAGE_luci-app-passwall2=m
+          # ssr-plus: nftables only (firewall4), Xray only, no extra cores
+          CONFIG_PACKAGE_luci-app-ssr-plus_Iptables_Transparent_Proxy=n
+          CONFIG_PACKAGE_luci-app-ssr-plus_Nftables_Transparent_Proxy=y
+          CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_NONE_V2RAY=n
           CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Xray=y
+          CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Shadowsocks_NONE_Client=y
+          CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Shadowsocks_Rust_Client=n
+          CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Shadowsocks_NONE_Server=y
+          CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Shadowsocks_Rust_Server=n
+          CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_ChinaDNS_NG=n
+          CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_MosDNS=n
           CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Http_Proxy=n
+          CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Mihomo=n
+          CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_GeoData=n
+          CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Shadow_TLS=n
+          CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Kcptun=n
+          CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_NaiveProxy=n
+          CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Shadowsocks_Simple_Obfs=n
+          CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Shadowsocks_V2ray_Plugin=n
+          CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_ShadowsocksR_Libev_Client=n
+          CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_ShadowsocksR_Libev_Server=n
+          # passwall: nftables only, Xray only, minimal clients
+          CONFIG_PACKAGE_luci-app-passwall_Iptables_Transparent_Proxy=n
+          CONFIG_PACKAGE_luci-app-passwall_Nftables_Transparent_Proxy=y
           CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Xray=y
           CONFIG_PACKAGE_luci-app-passwall_INCLUDE_SingBox=n
           CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Hysteria=n
           CONFIG_PACKAGE_luci-app-passwall_INCLUDE_NaiveProxy=n
           CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Shadowsocks_Rust_Client=n
           CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Shadowsocks_Rust_Server=n
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_ShadowsocksR_Libev_Client=n
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_ShadowsocksR_Libev_Server=n
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Shadow_TLS=n
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Simple_Obfs=n
           CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Haproxy=n
           CONFIG_PACKAGE_luci-app-passwall_INCLUDE_SmartDNS=n
           CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Geoview=n
           CONFIG_PACKAGE_luci-app-passwall_INCLUDE_V2ray_Geodata=n
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_V2ray_Plugin=n
           CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Xray_Plugin=n
+          # passwall2: Xray core only, nftables only, minimal clients
           CONFIG_PACKAGE_luci-app-passwall2_Basic_Core_Xray=y
+          CONFIG_PACKAGE_luci-app-passwall2_Iptables_Transparent_Proxy=n
+          CONFIG_PACKAGE_luci-app-passwall2_Nftables_Transparent_Proxy=y
           CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Haproxy=n
           CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Shadowsocks_Rust_Client=n
+          CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Shadowsocks_Rust_Server=n
           CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_ShadowsocksR_Libev_Client=n
+          CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_ShadowsocksR_Libev_Server=n
           CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Simple_Obfs=n
           CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_V2ray_Plugin=n
           EOF
@@ -119,21 +151,16 @@ jobs:
         run: |
           make -j$(nproc) || make -j1 V=s
 
-      - name: Collect outputs
-        id: collect
+      - name: Package release (firmware + per-plugin numbered dependencies)
         run: |
-          mkdir -p release
-          cp bin/targets/qualcommax/ipq807x/*redmi-ax6*squashfs-sysupgrade.bin release/ || true
-          cp bin/targets/qualcommax/ipq807x/sha256sums release/ || true
-          cp bin/packages/*/base/luci-app-ssr-plus*.apk release/ || true
-          cp bin/packages/*/base/luci-app-passwall2*.apk release/ || true
-          cp bin/packages/*/base/luci-app-passwall_*.apk release/ || true
-          if compgen -G "bin/packages/*/base/*.apk" > /dev/null; then
-            zip -j release/ax6-plugin-deps.zip bin/packages/*/base/*.apk
-          fi
-          ls -lh release/
-          echo "=== FIRMWARE & PLUGINS ==="
-          find release -maxdepth 1 -type f -printf '%f\n'
+          python3 .github/scripts/package_ax6_release.py \
+            --bin-dir bin \
+            --release-dir release \
+            --device "${DEVICE}" \
+            --upstream-sha "${UPSTREAM_SHA}" \
+            --run-number "${GITHUB_RUN_NUMBER}"
+          echo "=== RELEASE FILES ==="
+          find release -maxdepth 1 -type f -printf '%f (%s bytes)\n' | sort
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -153,8 +180,14 @@ jobs:
           body: |
             - 上游源码：`VIKINGYFY/immortalwrt@owrt` (${{ env.UPSTREAM_SHA }})
             - 设备：`${{ env.DEVICE }}`，target `qualcommax/ipq807x`，内核 6.18，满血 NSS/PPE
-            - 附带同批次编译的适配插件（APK 格式）：`luci-app-ssr-plus`、`luci-app-passwall`、`luci-app-passwall2`
-            - `ax6-plugin-deps.zip` 包含插件运行所需的全部依赖包，如需离线安装请先解压全部上传后安装
-            - 刷机/升级时请勿保留旧配置；插件与固件同次构建，可直接 `apk add *.apk` 安装
-          files: release/*
+            - `*_squashfs-sysupgrade.bin` 为本批次固件，`sha256sums` 为校验值
+            - 三款插件按 **各自独立** 的 zip 提供，只含该插件所需的依赖包（固件自带包已剔除），并按安装顺序编号 `01_`、`02_`…
+            - 为节省 AX6 闪存，请**只解压并安装你需要的那一个插件 zip**：解压后在该目录执行 `sh install.sh`
+            - 三款插件均以 Xray-core 为核心，未打包 Rust/Sing-box/Hysteria/Haproxy 等大体积可选核心与中文语言包
+            - 刷机/升级时请勿保留旧配置；插件必须与同批次固件配套使用
+          files: |
+            release/*.bin
+            release/*-deps.zip
+            release/README.txt
+            release/sha256sums
           fail_on_unmatched_files: false
