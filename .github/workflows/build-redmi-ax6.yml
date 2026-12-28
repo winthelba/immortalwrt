@@ -38,29 +38,19 @@ jobs:
           ref: owrt
           fetch-depth: 1
 
-      - name: Sync latest upstream VIKINGYFY/immortalwrt owrt
+      - name: Fetch latest upstream VIKINGYFY/immortalwrt owrt
         id: sync
         run: |
-          cp .github/workflows/build-redmi-ax6.yml /tmp/build-redmi-ax6.yml
-          git remote add upstream https://github.com/VIKINGYFY/immortalwrt.git
-          git fetch --depth 1 upstream owrt
+          cp -a .github /tmp/self-github
+          git remote set-url origin https://github.com/VIKINGYFY/immortalwrt.git
+          git fetch --depth 1 origin owrt
           OLD_SHA=$(git rev-parse HEAD)
           git reset --hard FETCH_HEAD
           NEW_SHA=$(git rev-parse HEAD)
           echo "UPSTREAM_SHA=$NEW_SHA" >> "$GITHUB_ENV"
           echo "upstream=$NEW_SHA" >> "$GITHUB_OUTPUT"
-          mkdir -p .github/workflows
-          cp /tmp/build-redmi-ax6.yml .github/workflows/build-redmi-ax6.yml
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A
-          if ! git diff --cached --quiet; then
-            git commit -m "Sync upstream owrt @ ${NEW_SHA:0:7}"
-            git push --force origin HEAD:owrt
-            echo "synced=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "synced=false" >> "$GITHUB_OUTPUT"
-          fi
+          rm -rf .github
+          cp -a /tmp/self-github .github
           echo "Upstream: $OLD_SHA -> $NEW_SHA"
 
       - name: Install build dependencies
