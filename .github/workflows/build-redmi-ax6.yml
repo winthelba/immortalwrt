@@ -1,6 +1,9 @@
-name: Build Redmi AX6 (VIKINGYFY owrt / NSS-PPE)
+name: Build Redmi AX6 (VIKINGYFY owrt / NSS-PPE + Proxy Plugins)
 
 on:
+  schedule:
+    # 每周日 04:00 北京时间（UTC 周六 20:00）自动拉取最新上游并编译
+    - cron: '0 20 * * 6'
   workflow_dispatch:
     inputs:
       device:
@@ -11,22 +14,22 @@ on:
         options:
           - redmi_ax6-stock
           - redmi_ax6
-      clean:
-        description: "Clean build (remove .config and bin first)"
+      create_release:
+        description: "Publish GitHub Release with firmware and plugins"
         required: false
         default: true
         type: boolean
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 360
     env:
-      DEVICE: ${{ inputs.device }}
-      TARGET: qualcommax/ipq807x
+      DEVICE: ${{ inputs.device || 'redmi_ax6-stock' }}
+      CREATE_RELEASE: ${{ inputs.create_release || true }}
 
     steps:
       - name: Checkout owrt branch
@@ -35,6 +38,31 @@ jobs:
           ref: owrt
           fetch-depth: 1
 
+      - name: Sync latest upstream VIKINGYFY/immortalwrt owrt
+        id: sync
+        run: |
+          cp .github/workflows/build-redmi-ax6.yml /tmp/build-redmi-ax6.yml
+          git remote add upstream https://github.com/VIKINGYFY/immortalwrt.git
+          git fetch --depth 1 upstream owrt
+          OLD_SHA=$(git rev-parse HEAD)
+          git reset --hard FETCH_HEAD
+          NEW_SHA=$(git rev-parse HEAD)
+          echo "UPSTREAM_SHA=$NEW_SHA" >> "$GITHUB_ENV"
+          echo "upstream=$NEW_SHA" >> "$GITHUB_OUTPUT"
+          mkdir -p .github/workflows
+          cp /tmp/build-redmi-ax6.yml .github/workflows/build-redmi-ax6.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "Sync upstream owrt @ ${NEW_SHA:0:7}"
+            git push origin HEAD:owrt
+            echo "synced=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "synced=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "Upstream: $OLD_SHA -> $NEW_SHA"
+
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -42,19 +70,23 @@ jobs:
             build-essential ccache ecj fastjar file g++ gawk gettext git \
             java-propose-classpath libelf-dev libncurses5-dev libncursesw5-dev \
             libssl-dev python3 python3-dev python3-setuptools rsync subversion \
-            swig time unzip wget xsltproc zlib1g-dev flex bison
+            swig time unzip wget xsltproc zlib1g-dev flex bison zip
 
-      - name: Clean previous build artifacts
-        if: ${{ inputs.clean }}
-        run: |
-          rm -rf .config bin build_dir staging_dir tmp dl
+      - name: Clean build directories
+        run: rm -rf .config bin build_dir staging_dir tmp dl
 
-      - name: Update and install feeds
+      - name: Add proxy plugin feeds
         run: |
+          cat >> feeds.conf.default <<'EOF'
+          src-git passwall_packages https://github.com/Openwrt-Passwall/openwrt-passwall-packages.git;main
+          src-git passwall https://github.com/Openwrt-Passwall/openwrt-passwall.git;main
+          src-git passwall2 https://github.com/Openwrt-Passwall/openwrt-passwall2.git;main
+          src-git helloworld https://github.com/fw876/helloworld.git;dev
+          EOF
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      - name: Configure for Redmi AX6
+      - name: Configure firmware and plugins
         run: |
           cat > .config <<EOF
           CONFIG_TARGET_qualcommax=y
@@ -64,31 +96,75 @@ jobs:
           CONFIG_TARGET_DEVICE_qualcommax_ipq807x_DEVICE_${DEVICE}=y
           CONFIG_DEVEL=y
           CONFIG_CCACHE=y
+          CONFIG_PACKAGE_luci-app-ssr-plus=m
+          CONFIG_PACKAGE_luci-app-passwall=m
+          CONFIG_PACKAGE_luci-app-passwall2=m
+          CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Xray=y
+          CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Http_Proxy=n
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Xray=y
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_SingBox=n
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Hysteria=n
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_NaiveProxy=n
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Shadowsocks_Rust_Client=n
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Shadowsocks_Rust_Server=n
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Haproxy=n
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_SmartDNS=n
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Geoview=n
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_V2ray_Geodata=n
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Xray_Plugin=n
+          CONFIG_PACKAGE_luci-app-passwall2_Basic_Core_Xray=y
+          CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Haproxy=n
+          CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Shadowsocks_Rust_Client=n
+          CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_ShadowsocksR_Libev_Client=n
+          CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Simple_Obfs=n
+          CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_V2ray_Plugin=n
           EOF
           make defconfig
-          grep -E 'CONFIG_TARGET_(qualcommax|DEVICE_qualcommax_ipq807x)' .config
+          grep -E 'CONFIG_TARGET_(qualcommax|DEVICE_qualcommax_ipq807x)|CONFIG_PACKAGE_luci-app-(ssr-plus|passwall|passwall2)=' .config
 
       - name: Download source packages
         run: make -j$(nproc) download || true
 
-      - name: Build firmware
+      - name: Build firmware and plugin packages
         run: |
           make -j$(nproc) || make -j1 V=s
 
-      - name: List generated images
+      - name: Collect outputs
+        id: collect
         run: |
-          ls -lh bin/targets/qualcommax/ipq807x/ || true
-          find bin/targets/qualcommax/ipq807x -maxdepth 1 -type f \( -name '*redmi-ax6*' -o -name 'sha256sums' \) -printf '%f %s bytes\n' || true
+          mkdir -p release
+          cp bin/targets/qualcommax/ipq807x/*redmi-ax6*squashfs-sysupgrade.bin release/ || true
+          cp bin/targets/qualcommax/ipq807x/sha256sums release/ || true
+          cp bin/packages/*/base/luci-app-ssr-plus*.apk release/ || true
+          cp bin/packages/*/base/luci-app-passwall2*.apk release/ || true
+          cp bin/packages/*/base/luci-app-passwall_*.apk release/ || true
+          if compgen -G "bin/packages/*/base/*.apk" > /dev/null; then
+            zip -j release/ax6-plugin-deps.zip bin/packages/*/base/*.apk
+          fi
+          ls -lh release/
+          echo "=== FIRMWARE & PLUGINS ==="
+          find release -maxdepth 1 -type f -printf '%f\n'
 
-      - name: Upload firmware artifacts
+      - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: redmi-ax6-${{ inputs.device }}-${{ github.run_number }}
-          path: |
-            bin/targets/qualcommax/ipq807x/*redmi-ax6*
-            bin/targets/qualcommax/ipq807x/sha256sums
+          name: redmi-ax6-${{ env.DEVICE }}-${{ github.run_number }}
+          path: release/*
           if-no-files-found: warn
           retention-days: 30
 
-# trigger workflow discovery
+      - name: Publish GitHub Release
+        if: ${{ env.CREATE_RELEASE == 'true' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: AX6-${{ github.run_number }}
+          name: Redmi AX6 (VIKINGYFY owrt / NSS-PPE) Build ${{ github.run_number }}
+          body: |
+            - 上游源码：`VIKINGYFY/immortalwrt@owrt` (${{ env.UPSTREAM_SHA }})
+            - 设备：`${{ env.DEVICE }}`，target `qualcommax/ipq807x`，内核 6.18，满血 NSS/PPE
+            - 附带同批次编译的适配插件（APK 格式）：`luci-app-ssr-plus`、`luci-app-passwall`、`luci-app-passwall2`
+            - `ax6-plugin-deps.zip` 包含插件运行所需的全部依赖包，如需离线安装请先解压全部上传后安装
+            - 刷机/升级时请勿保留旧配置；插件与固件同次构建，可直接 `apk add *.apk` 安装
+          files: release/*
+          fail_on_unmatched_files: false
