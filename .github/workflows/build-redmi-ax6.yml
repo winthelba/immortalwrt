@@ -90,3 +90,5 @@ jobs:
             bin/targets/qualcommax/ipq807x/sha256sums
           if-no-files-found: warn
           retention-days: 30
+
+# trigger workflow discovery
