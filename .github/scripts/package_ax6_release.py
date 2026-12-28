@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
 """Collect Redmi AX6 firmware and per-plugin APK dependency sets from an OpenWrt build.
 
-- Reads .PKGINFO from every built .apk to get pkgname / depends / provides / size.
-- Excludes packages already installed in the firmware image (manifest + profiles.json).
+OpenWrt's apk (v3/ADB format) is not a gzip tar, so dependency metadata is read
+from the generated Packages.manifest files (apk adbdump -> Debian-style stanzas).
+
+- Excludes packages already installed in the firmware image.
 - For each proxy plugin, computes the minimal transitive dependency closure and
   writes numbered .apk files (installation order) plus install.sh into its own folder.
 """
 
 import argparse
+import email.parser
 import glob
 import json
 import os
 import re
 import shutil
 import sys
-import tarfile
+import zipfile
 from collections import defaultdict
 
 PLUGINS = [
@@ -24,66 +27,73 @@ PLUGINS = [
 ]
 
 
-def read_pkginfo(path):
-    """Return dict of PKGINFO fields for an OpenWrt APK (gzip tar)."""
-    info = {"depends": [], "provides": []}
-    try:
-        with tarfile.open(path, "r:gz") as tf:
-            member = None
-            for m in tf.getmembers():
-                if os.path.basename(m.name) == ".PKGINFO":
-                    member = m
-                    break
-            if member is None:
-                return None
-            f = tf.extractfile(member)
-            if f is None:
-                return None
-            for raw in f.read().decode("utf-8", "replace").splitlines():
-                if "=" not in raw:
-                    continue
-                key, value = raw.split("=", 1)
-                key = key.strip()
-                value = value.strip()
-                if key in ("depends", "provides"):
-                    info[key].append(value)
-                else:
-                    info[key] = value
-    except (OSError, tarfile.TarError) as exc:
-        print(f"WARN: cannot read {path}: {exc}", file=sys.stderr)
-        return None
-    return info if "pkgname" in info else None
-
-
 def dep_name(token):
     """Strip version comparison and whitespace from an apk dependency token."""
     token = token.strip()
-    token = re.split(r"[<>=~! ]", token, maxsplit=1)[0]
-    return token.strip()
+    return re.split(r"[<>=~! ]", token, maxsplit=1)[0].strip()
+
+
+def split_field(value):
+    if not value:
+        return []
+    return [x.strip() for x in value.split(",") if x.strip()]
 
 
 def build_index(bin_dir):
+    """Return (index: pkgname -> info, provides: virtual -> set(pkgname))."""
+    apk_paths = sorted(glob.glob(os.path.join(bin_dir, "**", "*.apk"), recursive=True))
+    by_dir = defaultdict(list)
+    for p in apk_paths:
+        by_dir[os.path.dirname(p)].append(os.path.basename(p))
+
+    def find_apk(directory, name, version):
+        cands = by_dir.get(directory, [])
+        exact = [f for f in cands if f in (f"{name}-{version}.apk", f"{name}_{version}.apk")]
+        if exact:
+            return os.path.join(directory, exact[0])
+        prefix = [f for f in cands if f.startswith(f"{name}-") or f.startswith(f"{name}_")]
+        if prefix:
+            return os.path.join(directory, prefix[0])
+        # Fallback: search all directories
+        for d, files in by_dir.items():
+            for f in files:
+                if f.startswith(f"{name}-") or f.startswith(f"{name}_"):
+                    return os.path.join(d, f)
+        return None
+
     index = {}
     provides = defaultdict(set)
-    duplicates = []
-    for path in sorted(glob.glob(os.path.join(bin_dir, "**", "*.apk"), recursive=True)):
-        info = read_pkginfo(path)
-        if not info:
-            continue
-        name = info["pkgname"]
-        if name in index:
-            duplicates.append((name, path))
-            continue
-        info["path"] = path
-        info["size"] = int(info.get("size", "0") or 0)
-        index[name] = info
-        for prov in info["provides"]:
-            pname = dep_name(prov.split("=", 1)[0])
-            if pname:
-                provides[pname].add(name)
-    if duplicates:
-        print(f"INFO: skipped {len(duplicates)} duplicate APK entries")
-    return index, provides
+    manifests = sorted(glob.glob(os.path.join(bin_dir, "**", "Packages.manifest"), recursive=True))
+    for mf in manifests:
+        directory = os.path.dirname(mf)
+        with open(mf, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        for chunk in text.strip().split("\n\n"):
+            if not chunk.strip():
+                continue
+            stanza = email.parser.Parser().parsestr(chunk)
+            name = stanza.get("Package")
+            if not name:
+                continue
+            version = stanza.get("Version", "")
+            path = find_apk(directory, name, version)
+            if not path:
+                continue
+            info = {
+                "pkgname": name,
+                "version": version,
+                "path": path,
+                "depends": split_field(stanza.get("Depends")),
+                "provides": split_field(stanza.get("Provides")),
+                "size": int(stanza.get("Installed-Size", "0") or 0),
+            }
+            if name not in index:
+                index[name] = info
+            for prov in info["provides"]:
+                pname = dep_name(prov.split("=", 1)[0])
+                if pname:
+                    provides[pname].add(name)
+    return index, provides, manifests
 
 
 def firmware_packages(bin_dir, device):
@@ -136,9 +146,7 @@ def closure(root, index, provides, firmware):
     warnings = []
 
     def visit(pkg):
-        if pkg in visited:
-            return
-        if pkg in in_stack:
+        if pkg in visited or pkg in in_stack:
             return
         info = index.get(pkg)
         if info is None:
@@ -147,7 +155,6 @@ def closure(root, index, provides, firmware):
         for dep in info["depends"]:
             resolved = resolve_dep(dep, index, provides, firmware)
             if resolved is None:
-                # Virtual so:/cmd:/pc: deps are normally satisfied by the firmware image
                 if not dep_name(dep).startswith(("so:", "cmd:", "pc:")):
                     warnings.append(f"{pkg} depends on missing '{dep}'")
                 continue
@@ -194,27 +201,29 @@ def main():
     os.makedirs(release_dir, exist_ok=True)
     target_dir = os.path.join(bin_dir, "targets", "qualcommax", "ipq807x")
 
-    # 1. Firmware images (filename uses underscore or hyphen for the profile)
+    # 1. Firmware images
     firmware_files = sorted(
         set(
             glob.glob(os.path.join(target_dir, "*squashfs-sysupgrade.bin"))
             + glob.glob(os.path.join(target_dir, "*squashfs-factory.ubi"))
         )
     )
-    # Only keep images relevant to the requested device (first sysupgrade + factory)
-    if firmware_files:
-        for f in firmware_files:
-            shutil.copy2(f, release_dir)
+    for f in firmware_files:
+        shutil.copy2(f, release_dir)
     for extra in ("sha256sums", "profiles.json", "version.buildinfo"):
         p = os.path.join(target_dir, extra)
         if os.path.isfile(p):
             shutil.copy2(p, release_dir)
     print(f"Firmware files: {[os.path.basename(f) for f in firmware_files]}")
 
-    # 2. Index all APKs and packages already inside the firmware
-    index, provides = build_index(bin_dir)
+    # 2. Index all APKs via Packages.manifest and packages already in firmware
+    index, provides, manifests = build_index(bin_dir)
     firmware = firmware_packages(bin_dir, args.device)
-    print(f"Indexed {len(index)} APKs; {len(firmware)} packages already in firmware")
+    print(f"Read {len(manifests)} Packages.manifest; indexed {len(index)} APKs; "
+          f"{len(firmware)} packages already in firmware")
+    if not index:
+        print("ERROR: no APK metadata found in Packages.manifest!", file=sys.stderr)
+        sys.exit(1)
 
     # 3. Per-plugin dependency closure, numbered in topological order
     plugin_folders = os.path.join(release_dir, "plugins")
@@ -274,12 +283,9 @@ def main():
             f.write("\nRun: sh install.sh\n")
             f.write("Packages already present in the firmware are intentionally excluded.\n")
 
-        # One zip per plugin, with files at archive root for easy offline install
         zip_path = os.path.join(release_dir, f"{label}-deps.zip")
         if os.path.exists(zip_path):
             os.remove(zip_path)
-        import zipfile
-
         with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
             for name in sorted(os.listdir(folder)):
                 zf.write(os.path.join(folder, name), arcname=name)
@@ -290,6 +296,9 @@ def main():
         print(f"{root}: {len(ordered)} pkgs, ~{total_size / 1024 / 1024:.2f} MiB")
         for w in warnings:
             print(f"  WARN {w}")
+        if not ordered:
+            print(f"ERROR: empty dependency set for {root}", file=sys.stderr)
+            sys.exit(1)
 
     readme_lines += [
         "",
@@ -300,7 +309,6 @@ def main():
     with open(os.path.join(release_dir, "README.txt"), "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(readme_lines))
 
-    # Safety check: firmware must exist
     if not firmware_files:
         print("ERROR: no sysupgrade firmware found!", file=sys.stderr)
         sys.exit(1)
